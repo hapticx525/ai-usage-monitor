@@ -1,0 +1,5 @@
+UsageMonitor.exe
+settings.json
+last-claude.json
+*.txt
+*.zip
