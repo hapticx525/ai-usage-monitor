@@ -20,14 +20,14 @@ using WF = System.Windows.Forms;
 using GDI = System.Drawing;
 
 [assembly: AssemblyTitle("Usage Monitor")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
 
 namespace UsageMonitor
 {
     public class Settings
     {
         public double X = double.NaN, Y = double.NaN;
-        public bool Card = true, Strip = false, TopMost = true;
+        public bool Card = true, Strip = false, TopMost = false;
 
         static string FilePath { get { return System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.json"); } }
 
@@ -97,7 +97,7 @@ namespace UsageMonitor
 
         public static string Left(LimitWindow w, DateTime now)
         {
-            if (w.ResetsAt == null) return string.IsNullOrEmpty(w.ResetText) ? "" : "Resets " + w.ResetText;
+            if (w.ResetsAt == null) return string.IsNullOrEmpty(w.ResetText) ? "Not started yet" : "Resets " + w.ResetText;
             TimeSpan t = w.ResetsAt.Value - now;
             if (t.TotalSeconds <= 0) return "Just reset, updating soon";
             if (t.TotalDays >= 1) return "Resets in " + (int)t.TotalDays + "d " + t.Hours + "h";
@@ -133,6 +133,23 @@ namespace UsageMonitor
         [StructLayout(LayoutKind.Sequential)] struct LASTINPUT { public uint Size, Time; }
         [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUT i);
 
+        public delegate void WinEvent(IntPtr hook, uint ev, IntPtr h, int obj, int child, uint thread, uint time);
+        [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, WinEvent f, uint pid, uint tid, uint flags);
+        [DllImport("kernel32.dll")] static extern bool SetProcessWorkingSetSize(IntPtr p, IntPtr min, IntPtr max);
+
+        // Hand memory that is no longer needed back to Windows.
+        public static void Trim()
+        {
+            GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+            using (var p = Process.GetCurrentProcess()) SetProcessWorkingSetSize(p.Handle, new IntPtr(-1), new IntPtr(-1));
+        }
+
+        public static bool IsDesktop(IntPtr h)
+        {
+            var name = new System.Text.StringBuilder(64); GetClassName(h, name, 64);
+            return name.ToString() == "Progman" || name.ToString() == "WorkerW";
+        }
+
         public static double IdleMinutes()
         {
             var i = new LASTINPUT(); i.Size = (uint)Marshal.SizeOf(i);
@@ -162,7 +179,7 @@ namespace UsageMonitor
     {
         const double W = 300;
         readonly StackPanel body = new StackPanel();
-        public Action OnRefresh, OnHide, OnMoved;
+        public Action OnRefresh, OnHide, OnMoved, OnMenu;
 
         public CardWindow()
         {
@@ -170,6 +187,7 @@ namespace UsageMonitor
             ResizeMode = ResizeMode.NoResize; ShowInTaskbar = false; ShowActivated = false; SizeToContent = SizeToContent.WidthAndHeight;
             Content = Glass.Pane(body);
             MouseLeftButtonDown += delegate { try { DragMove(); } catch (InvalidOperationException) { } if (OnMoved != null) OnMoved(); };
+            MouseRightButtonUp += delegate { if (OnMenu != null) OnMenu(); };
             SourceInitialized += delegate { Native.Quiet(this); Glass.Apply(this); };
         }
 
@@ -247,16 +265,18 @@ namespace UsageMonitor
     public class Controller
     {
         // Gentle on purpose: these are the only two requests this app causes.
-        const double ClaudeEvery = 5, CodexEvery = 3, IdleEvery = 20, AfterError = 15;
+        const double ClaudeEvery = 5, CodexEvery = 3, SlowEvery = 20, AfterError = 15;
 
         readonly Settings cfg = Settings.Load();
         readonly CardWindow card = new CardWindow();
         readonly StripWindow strip = new StripWindow();
         readonly WF.NotifyIcon tray = new WF.NotifyIcon();
-        WF.ToolStripMenuItem miCard, miStrip, miTop, miStart;
+        WF.ToolStripMenuItem miCard, miStrip, miTop, miDesk, miStart;
         Snapshot claude = ClaudeSource.Remembered(), codex = new Snapshot();
-        DateTime claudeNext = DateTime.MinValue, codexNext = DateTime.MinValue, manualOk = DateTime.MinValue, lastRender;
-        bool claudeBusy, codexBusy;
+        DateTime claudeNext = DateTime.MinValue, codexNext = DateTime.MinValue, manualOk = DateTime.MinValue, claudeFrom, codexFrom, peekUntil;
+        string drawnCard = "", drawnStrip = "", drawnTray = "";
+        Layer layer; bool peek; Native.WinEvent onForeground;
+        bool claudeBusy, codexBusy, force;
         IntPtr iconHandle = IntPtr.Zero;
 
         static string StartupLink { get { return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "Usage Monitor.lnk"); } }
@@ -269,33 +289,46 @@ namespace UsageMonitor
             else if (claude.Windows.Count > 0) claudeNext = DateTime.Now.AddMinutes(3);
             card.OnRefresh = Manual; card.OnHide = delegate { ShowCard(false); };
             card.OnMoved = delegate { cfg.X = card.Left; cfg.Y = card.Top; cfg.Save(); };
-            strip.OnClick = delegate { ShowCard(!card.IsVisible); };
+            strip.OnClick = delegate { Toggle(); };
+            card.OnMenu = delegate { tray.ContextMenuStrip.Show(WF.Cursor.Position); };
             strip.OnMenu = delegate { tray.ContextMenuStrip.Show(WF.Cursor.Position); };
 
             var m = new WF.ContextMenuStrip();
-            miCard = Item(m, "Show card  (Ctrl+Alt+U)", delegate { ShowCard(!card.IsVisible); });
+            miCard = Item(m, "Show card  (Ctrl+Alt+U)", delegate { Toggle(); });
             miStrip = Item(m, "Show mini bar on the taskbar", delegate { cfg.Strip = !cfg.Strip; cfg.Save(); });
-            miTop = Item(m, "Keep card on top", delegate { cfg.TopMost = !cfg.TopMost; card.Topmost = cfg.TopMost; cfg.Save(); });
+            m.Items.Add(new WF.ToolStripSeparator());
+            miTop = Item(m, "Card on top of everything", delegate { cfg.TopMost = true; cfg.Save(); Place(); });
+            miDesk = Item(m, "Card on the desktop only", delegate { cfg.TopMost = false; peek = false; cfg.Save(); Place(); });
+            m.Items.Add(new WF.ToolStripSeparator());
             miStart = Item(m, "Start with Windows", delegate { ToggleStartup(); });
             m.Items.Add(new WF.ToolStripSeparator());
             Item(m, "Refresh now", delegate { Manual(); });
             Item(m, "Quit", delegate { tray.Visible = false; Application.Current.Shutdown(); });
             m.Opening += delegate
             {
-                miCard.Checked = card.IsVisible; miStrip.Checked = cfg.Strip; miTop.Checked = cfg.TopMost; miStart.Checked = File.Exists(StartupLink);
+                miCard.Checked = card.IsVisible; miStrip.Checked = cfg.Strip; miTop.Checked = cfg.TopMost; miDesk.Checked = !cfg.TopMost; miStart.Checked = File.Exists(StartupLink);
             };
             tray.ContextMenuStrip = m;
-            tray.MouseClick += delegate(object o, WF.MouseEventArgs e) { if (e.Button == WF.MouseButtons.Left) ShowCard(!card.IsVisible); };
+            tray.MouseClick += delegate(object o, WF.MouseEventArgs e) { if (e.Button == WF.MouseButtons.Left) Toggle(); };
 
+            layer = new Layer(card);
             RenderAll();
             tray.Visible = true;
             // Opening the app a second time opens or closes the card.
             var d = Dispatcher.CurrentDispatcher;
-            ThreadPool.RegisterWaitForSingleObject(Program.Toggle, delegate { d.BeginInvoke(new Action(delegate { ShowCard(!card.IsVisible); })); }, null, -1, false);
-            card.Topmost = cfg.TopMost;
-            if (cfg.Card) ShowCard(true);
-            Glass.Hotkey(card, delegate { ShowCard(!card.IsVisible); });
-            var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            ThreadPool.RegisterWaitForSingleObject(Program.Toggle, delegate { d.BeginInvoke(new Action(delegate { Toggle(); })); }, null, -1, false);
+            if (cfg.Card) { if (!withWindows) Peek(); ShowCard(true); }
+            Glass.Hotkey(card, delegate { Toggle(); });
+            // Switching apps is when the taskbar changes, so that is when to look. In between the app sleeps.
+            Taskbar.Changed = delegate { d.BeginInvoke(new Action(DockStrip)); };
+            var later = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.2) };
+            later.Tick += delegate { later.Stop(); Sink(); Taskbar.Poke(); DockStrip(); };
+            onForeground = delegate { Sink(); DockStrip(); later.Stop(); later.Start(); };
+            Native.SetWinEventHook(3, 3, IntPtr.Zero, onForeground, 0, 0, 0);
+            var trim = new DispatcherTimer { Interval = TimeSpan.FromSeconds(12) };
+            trim.Tick += delegate { trim.Stop(); Native.Trim(); };
+            trim.Start();
+            var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
             t.Tick += delegate { Tick(); };
             t.Start();
             Tick();
@@ -306,11 +339,26 @@ namespace UsageMonitor
             var i = new WF.ToolStripMenuItem(text); i.Click += h; m.Items.Add(i); return i;
         }
 
+        void Place() { if (cfg.TopMost || peek) layer.OnTop(); else layer.OnDesktop(); }
+        void Peek() { peek = !cfg.TopMost; peekUntil = DateTime.Now.AddSeconds(10); }
+
+        // On the desktop layer, opening the card brings it to the front for a moment, then it goes back.
+        void Toggle()
+        {
+            if (cfg.TopMost) { ShowCard(!card.IsVisible); return; }
+            if (card.IsVisible && peek) { peek = false; Place(); }
+            else if (card.IsVisible && !layer.Covered()) ShowCard(false);
+            else { Peek(); ShowCard(true); }
+        }
+
+        void Sink() { if (!cfg.TopMost && !peek && card.IsVisible) layer.OnDesktop(); }
+        void DockStrip() { strip.Dock(cfg.Strip && !Native.FullScreenApp()); }
+
         void ShowCard(bool on)
         {
             if (on)
             {
-                card.Show(); card.UpdateLayout();
+                drawnCard = ""; card.Show(); DrawCard(); Place(); card.UpdateLayout();
                 Rect a = SystemParameters.WorkArea;
                 bool off = double.IsNaN(cfg.X)
                     || cfg.X < SystemParameters.VirtualScreenLeft - 20 || cfg.X > SystemParameters.VirtualScreenLeft + SystemParameters.VirtualScreenWidth - 80
@@ -318,7 +366,7 @@ namespace UsageMonitor
                 card.Left = off ? a.Right - card.ActualWidth - 12 : cfg.X;
                 card.Top = off ? a.Bottom - card.ActualHeight - 12 : cfg.Y;
             }
-            else card.Hide();
+            else { peek = false; card.Hide(); }
             cfg.Card = on; cfg.Save();
         }
 
@@ -326,8 +374,9 @@ namespace UsageMonitor
         {
             if (DateTime.Now < manualOk) return;      // at most one manual refresh a minute
             manualOk = DateTime.Now.AddMinutes(1);
-            claudeNext = codexNext = DateTime.MinValue;
+            claudeNext = codexNext = DateTime.MinValue; force = true;
             Tick();
+            force = false;
         }
 
         static void Link(string file, string args)
@@ -362,7 +411,7 @@ namespace UsageMonitor
         {
             DateTime now = DateTime.Now, n;
             if (s.State != FetchState.Ok) return now.AddMinutes(AfterError);
-            n = now.AddMinutes(s.Slow || Native.IdleMinutes() > 10 ? IdleEvery : normal);
+            n = now.AddMinutes(s.Slow ? SlowEvery : normal);
             foreach (var w in s.Windows)
                 if (w.ResetsAt != null && w.ResetsAt.Value > now && w.ResetsAt.Value.AddSeconds(30) < n) n = w.ResetsAt.Value.AddSeconds(30);
             return n;
@@ -382,7 +431,7 @@ namespace UsageMonitor
             {
                 Snapshot s;
                 try { s = get(); } catch (Exception e) { s = new Snapshot { State = FetchState.Error, Message = "Could not read: " + e.Message, At = DateTime.Now }; }
-                d.BeginInvoke(new Action(delegate { done(s); RenderAll(); }));
+                d.BeginInvoke(new Action(delegate { done(s); RenderAll(); Native.Trim(); }));
             });
             th.IsBackground = true; th.Start();
         }
@@ -390,30 +439,55 @@ namespace UsageMonitor
         void Tick()
         {
             DateTime now = DateTime.Now;
-            if (!claudeBusy && now >= claudeNext)
+            // Nobody is looking when the PC has been left alone, so nothing is checked until someone is back.
+            bool here = Native.IdleMinutes() < 10;
+            if (here && !claudeBusy && now >= claudeNext)
             {
-                claudeBusy = true;
-                Fetch(ClaudeSource.Fetch, delegate(Snapshot s) { claudeBusy = false; claude = Merge(claude, s); ClaudeSource.Remember(s); claudeNext = Next(s, ClaudeEvery); });
-                RenderAll();
+                if (force || Activity.Worth(claude, claudeFrom, Activity.Claude, now))
+                {
+                    claudeBusy = true; claudeFrom = now;
+                    Fetch(ClaudeSource.Fetch, delegate(Snapshot s) { claudeBusy = false; claude = Merge(claude, s); ClaudeSource.Remember(s); claudeNext = Next(s, ClaudeEvery); });
+                }
+                else claudeNext = now.AddMinutes(ClaudeEvery);
             }
-            if (!codexBusy && now >= codexNext)
+            if (here && !codexBusy && now >= codexNext)
             {
-                codexBusy = true;
-                Fetch(CodexSource.Fetch, delegate(Snapshot s) { codexBusy = false; codex = Merge(codex, s); codexNext = Next(s, CodexEvery); });
-                RenderAll();
+                if (force || Activity.Worth(codex, codexFrom, Activity.Codex, now))
+                {
+                    codexBusy = true; codexFrom = now;
+                    Fetch(CodexSource.Fetch, delegate(Snapshot s) { codexBusy = false; codex = Merge(codex, s); codexNext = Next(s, CodexEvery); });
+                }
+                else codexNext = now.AddMinutes(CodexEvery);
             }
-            if ((now - lastRender).TotalSeconds >= 15) RenderAll();
+            if (peek && card.IsMouseOver) peekUntil = now.AddSeconds(4);
+            if (peek && now > peekUntil) { peek = false; Place(); }
+            RenderAll();
+            Sink();
+            DockStrip();
+        }
 
-            bool want = cfg.Strip && !Native.FullScreenApp();
-            strip.Dock(want);
+        // Everything a window shows, as text. Windows are only redrawn when this changes.
+        static string Look(Snapshot s, bool ago)
+        {
+            DateTime now = DateTime.Now;
+            return s.State + s.Message + s.Plan + s.Slow + (ago ? Ui.Ago(s.At, now) : "") + string.Join("|", s.Windows.Select(w => w.Label + Math.Round(w.Percent) + Ui.Left(w, now)).ToArray());
+        }
+
+        void DrawCard()
+        {
+            string look = Look(claude, true) + Look(codex, true) + (claudeBusy || codexBusy);
+            if (!card.IsVisible || look == drawnCard) return;
+            drawnCard = look; card.Render(claude, codex, claudeBusy || codexBusy);
         }
 
         void RenderAll()
         {
-            lastRender = DateTime.Now;
-            card.Render(claude, codex, claudeBusy || codexBusy);
-            strip.Render(claude, codex);
+            DrawCard();
+            string look = Look(claude, false) + Look(codex, false);
+            if (cfg.Strip && look != drawnStrip) { drawnStrip = look; strip.Render(claude, codex); }
             string tip = Line("Claude", claude) + "\n" + Line("Codex", codex);
+            if (tip == drawnTray) return;
+            drawnTray = tip;
             tray.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
             DrawTray();
         }
@@ -465,6 +539,7 @@ namespace UsageMonitor
             using (var mutex = new Mutex(true, "UsageMonitor.SingleInstance", out first))
             {
                 if (!first) { if (args.Length == 0) Toggle.Set(); return 0; }
+                if (Environment.GetEnvironmentVariable("UM_GPU") == null) RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;    // a still picture needs no graphics memory
                 var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
                 var c = new Controller();
                 app.Startup += delegate { c.Start(args.Length == 1 && args[0] == "--startup"); };

@@ -39,6 +39,6 @@ $w.Write($png); $w.Close()
 & "$fw\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 "/out:$out" "/win32icon:$src\app.ico" "/win32manifest:$src\app.manifest" `
     "/lib:$fw,$fw\WPF" /r:PresentationFramework.dll /r:PresentationCore.dll /r:WindowsBase.dll /r:System.Xaml.dll /r:UIAutomationClient.dll /r:UIAutomationTypes.dll `
     /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:Microsoft.CSharp.dll /r:System.Core.dll `
-    "$src\Sources.cs" "$src\App.cs" "$src\Glass.cs" "$src\Strip.cs" "$src\Tests.cs"
+    "$src\Sources.cs" "$src\App.cs" "$src\Glass.cs" "$src\Strip.cs" "$src\Layer.cs" "$src\Tests.cs"
 if ($LASTEXITCODE -ne 0) { throw 'build failed' }
 Write-Output "built $out"

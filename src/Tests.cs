@@ -49,6 +49,20 @@ namespace UsageMonitor
             Is("remembers percent", back.Windows.Count == 1 ? back.Windows[0].Percent : -1, 58.0);
             Is("remembers reset time", back.Windows.Count == 1 ? back.Windows[0].ResetsAt : null, new DateTime(2026, 12, 31, 2, 0, 0));
 
+            var t0 = new DateTime(2026, 12, 31, 1, 0, 0);
+            string dir = Path.Combine(Path.GetTempPath(), "usage-monitor-test"); Directory.CreateDirectory(dir);
+            string file = Path.Combine(dir, "a.jsonl"); File.WriteAllText(file, ""); File.SetLastWriteTime(file, t0.AddMinutes(-5));
+            var known = new Snapshot { State = FetchState.Ok, At = t0 };
+            Is("not used since: skip", Activity.Worth(known, t0, dir, t0.AddMinutes(20)), false);
+            Is("an hour later: check", Activity.Worth(known, t0, dir, t0.AddMinutes(60)), true);
+            known.Windows.Add(new LimitWindow { ResetsAt = t0.AddMinutes(10) });
+            Is("before the reset: skip", Activity.Worth(known, t0, dir, t0.AddMinutes(5)), false);
+            Is("after the reset: check", Activity.Worth(known, t0, dir, t0.AddMinutes(20)), true);
+            known.Windows.Clear(); File.SetLastWriteTime(file, t0.AddMinutes(3));
+            Is("used since: check", Activity.Worth(known, t0, dir, t0.AddMinutes(5)), true);
+            Is("folder missing: check", Activity.Worth(known, t0, dir + "-none", t0.AddMinutes(5)), true);
+            Directory.Delete(dir, true);
+
             // taskbar measured on the real PC: widgets, start+search+apps, clock area
             var used = new List<int[]> { new[] { 6, 158 }, new[] { 518, 1403 }, new[] { 1662, 1920 } };
             var gaps = Taskbar.Free(used, 0, 1920, 1662);

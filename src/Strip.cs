@@ -148,7 +148,7 @@ namespace UsageMonitor
 
         public void Dock(bool wanted)
         {
-            Taskbar.Scan();
+            if (wanted) Taskbar.Scan();
             var bar = Taskbar.Current;
             if (!wanted || bar == null) { if (IsVisible) Hide(); return; }
             var src = PresentationSource.FromVisual(this);
@@ -172,13 +172,28 @@ namespace UsageMonitor
     {
         public int Top, Height;
         public List<int[]> Gaps = new List<int[]>();
+        string Key { get { return Top + ":" + string.Join(",", Gaps.Select(g => g[0] + "-" + g[1]).ToArray()); } }
         public static volatile Taskbar Current;
-        static int busy; static DateTime next;
+        public static Action Changed;
+        static int busy; static DateTime next, last;
+
+        // Look again soon, but never more than once a second.
+        public static void Poke() { next = last.AddSeconds(1); }
 
         public static void Scan()
         {
             if (DateTime.Now < next || Interlocked.Exchange(ref busy, 1) == 1) return;
-            var th = new Thread(delegate() { try { Current = Read() ?? Current; } catch (Exception) { } finally { next = DateTime.Now.AddSeconds(3); busy = 0; } });
+            last = DateTime.Now; next = last.AddSeconds(30);
+            var th = new Thread(delegate()
+            {
+                try
+                {
+                    var was = Current; var now = Read();
+                    if (now != null) { Current = now; if (was == null || was.Key != now.Key) { var c = Changed; if (c != null) c(); } }
+                }
+                catch (Exception) { }
+                finally { busy = 0; }
+            });
             th.SetApartmentState(ApartmentState.MTA); th.IsBackground = true; th.Start();
         }
 
